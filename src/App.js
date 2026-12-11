@@ -3411,6 +3411,15 @@ function CutProcessPanel({ items, recipes, orders, onAddRecipe, onDeleteRecipe, 
   const [name, setName] = useState('');
   const [outputItemId, setOutputItemId] = useState('');
   const [ingredients, setIngredients] = useState([{ key: 'row-0', itemId: '', qtyPerUnit: '', unit: 'g' }]);
+  const [editingId, setEditingId] = useState(null);
+  const resetForm = () => { setEditingId(null); setName(''); setOutputItemId(''); setIngredients([{ key: 'row-0', itemId: '', qtyPerUnit: '', unit: 'g' }]); };
+  const startEdit = (r) => {
+    setEditingId(r.id);
+    setName(r.name || '');
+    setOutputItemId(r.outputItemId || '');
+    setIngredients((r.ingredients || []).length ? r.ingredients.map((ing, i) => ({ key: `e${i}-${Date.now()}`, itemId: ing.itemId, qtyPerUnit: String(ing.qtyPerUnit ?? ''), unit: ing.unit || 'g' })) : [{ key: 'row-0', itemId: '', qtyPerUnit: '', unit: 'g' }]);
+    try { window.scrollTo({ top: 0, behavior: 'smooth' }); } catch (e) { /* ignore */ }
+  };
 
   const addIngredientRow = () =>
     setIngredients((prev) => [...prev, { key: `row-${prev.length}-${Date.now()}`, itemId: '', qtyPerUnit: '', unit: 'g' }]);
@@ -3421,15 +3430,15 @@ function CutProcessPanel({ items, recipes, orders, onAddRecipe, onDeleteRecipe, 
   const saveRecipe = () => {
     const validIngredients = ingredients.filter((r) => r.itemId && Number(r.qtyPerUnit) > 0);
     if (!name.trim() || !outputItemId || validIngredients.length === 0) return;
+    const orig = editingId ? recipes.find((x) => x.id === editingId) : null;
     onAddRecipe({
-      id: `RCP-${Date.now().toString(36).toUpperCase().slice(-5)}`,
+      ...(orig || {}),
+      id: editingId || `RCP-${Date.now().toString(36).toUpperCase().slice(-5)}`,
       name: name.trim(),
       outputItemId,
       ingredients: validIngredients.map((r, i) => ({ id: `ing-${i}-${r.key}`, itemId: r.itemId, qtyPerUnit: Number(r.qtyPerUnit), unit: r.unit })),
     });
-    setName('');
-    setOutputItemId('');
-    setIngredients([{ key: 'row-0', itemId: '', qtyPerUnit: '', unit: 'g' }]);
+    resetForm();
   };
 
   const itemName = (id) => items.find((it) => it.id === id)?.name || 'Unknown item';
@@ -3468,12 +3477,12 @@ function CutProcessPanel({ items, recipes, orders, onAddRecipe, onDeleteRecipe, 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 18 }}>
       <div style={{ display: 'grid', gridTemplateColumns: '320px 1fr', gap: 18 }}>
-        <Panel style={{ alignSelf: 'start' }}>
+        <Panel style={{ alignSelf: 'start', ...(editingId ? { border: `1.5px solid ${LEAF}` } : {}) }}>
           <p style={{ margin: '0 0 4px', fontWeight: 700, fontSize: 13, color: INK, display: 'flex', alignItems: 'center', gap: 6 }}>
-            <Scissors size={14} /> Create recipe
+            <Scissors size={14} /> {editingId ? 'Edit recipe' : 'Create recipe'}
           </p>
           <p style={{ margin: '0 0 10px', fontSize: 11, color: MUTED }}>
-            Recipes describe how much of each item goes into one unit of a processed product.
+            {editingId ? 'Badlav karke "Update recipe" dabayein.' : 'Recipes describe how much of each item goes into one unit of a processed product.'}
           </p>
           <input placeholder="Recipe name (e.g. Pulao Veggie Mix)" value={name} onChange={(e) => setName(e.target.value)} style={inputStyle} />
           <SmartSelect value={outputItemId} onChange={(e) => setOutputItemId(e.target.value)} style={{ ...inputStyle, padding: '8px 6px' }}>
@@ -3481,6 +3490,7 @@ function CutProcessPanel({ items, recipes, orders, onAddRecipe, onDeleteRecipe, 
             {items.map((it) => (
               <option key={it.id} value={it.id}>{it.name} ({it.uom})</option>
             ))}
+            {outputItemId && !items.some((it) => it.id === outputItemId) && <option value={outputItemId}>{outputItemId} (not in this list)</option>}
           </SmartSelect>
 
           <p style={{ margin: '6px 0 6px', fontSize: 11, fontWeight: 700, color: MUTED }}>INGREDIENTS (per 1 output unit)</p>
@@ -3495,6 +3505,7 @@ function CutProcessPanel({ items, recipes, orders, onAddRecipe, onDeleteRecipe, 
                 {items.filter((it) => it.id !== outputItemId).map((it) => (
                   <option key={it.id} value={it.id}>{it.name}</option>
                 ))}
+                {row.itemId && !items.some((it) => it.id === row.itemId) && <option value={row.itemId}>{row.itemId} (not in this list)</option>}
               </SmartSelect>
               <input
                 placeholder="Qty"
@@ -3527,8 +3538,13 @@ function CutProcessPanel({ items, recipes, orders, onAddRecipe, onDeleteRecipe, 
           </button>
 
           <button onClick={saveRecipe} style={{ width: '100%', background: LEAF, color: '#fff', border: 'none', borderRadius: 10, padding: '10px 0', fontWeight: 700, fontSize: 13, cursor: 'pointer' }}>
-            Save recipe
+            {editingId ? 'Update recipe' : 'Save recipe'}
           </button>
+          {editingId && (
+            <button onClick={resetForm} style={{ width: '100%', marginTop: 8, background: '#fff', color: INK, border: `1px solid ${LINE}`, borderRadius: 10, padding: '9px 0', fontWeight: 700, fontSize: 13, cursor: 'pointer' }}>
+              Cancel edit
+            </button>
+          )}
         </Panel>
 
         <Panel>
@@ -3538,16 +3554,21 @@ function CutProcessPanel({ items, recipes, orders, onAddRecipe, onDeleteRecipe, 
             <thead><tr><Th>Recipe</Th><Th>Output item</Th><Th>Ingredients</Th><Th /></tr></thead>
             <tbody>
               {recipes.map((r) => (
-                <tr key={r.id}>
+                <tr key={r.id} style={{ background: editingId === r.id ? '#EAF3DE' : 'transparent' }}>
                   <Td style={{ fontWeight: 700 }}>{r.name}</Td>
                   <Td>{itemName(r.outputItemId)}</Td>
                   <Td style={{ fontSize: 12 }}>
                     {r.ingredients.map((ing) => `${ing.qtyPerUnit}${ing.unit} ${itemName(ing.itemId)}`).join(', ')}
                   </Td>
                   <Td>
-                    <button onClick={() => onDeleteRecipe(r.id)} style={{ background: 'none', border: 'none', color: TOMATO, cursor: 'pointer', display: 'flex' }}>
-                      <Trash2 size={14} />
-                    </button>
+                    <div style={{ display: 'flex', gap: 10, alignItems: 'center' }}>
+                      <button onClick={() => startEdit(r)} title="Edit recipe" style={{ background: 'none', border: 'none', color: LEAF, cursor: 'pointer', display: 'flex', alignItems: 'center', gap: 3, fontSize: 12, fontWeight: 700 }}>
+                        <Pencil size={14} /> Edit
+                      </button>
+                      <button onClick={() => { if (editingId === r.id) resetForm(); onDeleteRecipe(r.id); }} title="Delete recipe" style={{ background: 'none', border: 'none', color: TOMATO, cursor: 'pointer', display: 'flex' }}>
+                        <Trash2 size={14} />
+                      </button>
+                    </div>
                   </Td>
                 </tr>
               ))}
