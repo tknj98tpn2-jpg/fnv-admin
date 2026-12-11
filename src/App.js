@@ -1408,7 +1408,7 @@ export default function AdminPanel() {
               onResetOldOrders={resetOldOrders}
             />
           )}
-          {tab === 'purchase' && <PurchasePanel purchases={cityPurchases} orders={cityOrders} items={cityItems} allItems={items} recipes={recipes} vendors={cityVendors} vendorLedger={cityVendorLedger} totalSpend={totalSpend} stockCounts={cityStockCounts} indentBatches={cityIndentBatches} onAdd={addPurchase} onAddLedgerEntry={addLedgerEntry} onSavePlacedOrder={savePlacedOrder} onDeleteOldPurchases={removePurchasesByIds} onResetPurchaseNeeds={excludeOldOrdersFromPurchase} onRestoreExcluded={restoreExcludedOrders} />}
+          {tab === 'purchase' && <PurchasePanel grnReports={cityGrnReports} pricingPurchases={pricingPurchases} pricingConfig={pricingConfig} city={effectiveCity} canPrice={hasPermission(currentRole?.permissions, 'pricing')} onUpdatePricing={updatePricingConfig} purchases={cityPurchases} orders={cityOrders} items={cityItems} allItems={items} recipes={recipes} vendors={cityVendors} vendorLedger={cityVendorLedger} totalSpend={totalSpend} stockCounts={cityStockCounts} indentBatches={cityIndentBatches} onAdd={addPurchase} onAddLedgerEntry={addLedgerEntry} onSavePlacedOrder={savePlacedOrder} onDeleteOldPurchases={removePurchasesByIds} onResetPurchaseNeeds={excludeOldOrdersFromPurchase} onRestoreExcluded={restoreExcludedOrders} />}
           {tab === 'stockcount' && <StockCountPanel items={cityItems} stockCounts={cityStockCounts} purchases={cityPurchases} dispatchLog={cityDispatchLog} onRecord={recordStockCount} onReset={resetStockCounts} />}
           {tab === 'pricing' && <PricingPanel orders={cityOrders} items={cityItems} allItems={items} purchases={pricingPurchases} pricingConfig={pricingConfig} city={effectiveCity} onUpdate={updatePricingConfig} recipes={recipes} />}
           {tab === 'sales' && (
@@ -5478,7 +5478,261 @@ function printInvoice(inv) {
   openHtmlInPrintWindow(html);
 }
 
-function PurchasePanel({ purchases, orders, items, allItems, recipes, vendors, vendorLedger, totalSpend, stockCounts, indentBatches, onAdd, onAddLedgerEntry, onSavePlacedOrder, onDeleteOldPurchases, onResetPurchaseNeeds, onRestoreExcluded }) {
+function SpCard({ children, style }) {
+  return <div style={{ background: '#fff', border: `1px solid ${LINE}`, borderRadius: 12, padding: 14, ...style }}>{children}</div>;
+}
+// The articles an item is sold as on Blinkit / Flipkart (its own channel codes,
+// plus the cut items whose recipe uses it), each with the price from the most
+// recently uploaded PO that carries that article.
+const PO_PLATFORM_STYLE = {
+  Blinkit: { bg: '#FFF4C2', fg: '#7A5B00' },
+  Flipkart: { bg: '#E3EEFF', fg: '#1F4FA8' },
+};
+const poReportTime = (report) => {
+  const m = String(report?.id || '').match(/^PO-([0-9A-Z]+)$/i);
+  const t = m ? parseInt(m[1].toLowerCase(), 36) : 0;
+  return t > 1500000000000 && t < 4100000000000 ? t : 0; // ms timestamp, else unknown
+};
+// "BH - Drumstick, 250 gm" and "Drumstick 250g" → "drumstick250g" for name matching.
+const poNameKey = (s) => String(s || '').toLowerCase().replace(/^\s*bh\s*-?\s*/, '').replace(/\b(gms?|grams?)\b/g, 'g').replace(/[^a-z0-9]/g, '');
+const packLabel = (size, unit) => (size ? `${size} ${unit || ''}`.trim() : '');
+const packInKg = (size, unit) => {
+  const n = Number(size) || 0;
+  const u = String(unit || '').toLowerCase();
+  if (!n) return 0;
+  if (u === 'kg' || u === 'kgs') return n;
+  if (u === 'g' || u === 'gm' || u === 'gms' || u === 'gram' || u === 'grams') return n / 1000;
+  return 0;
+};
+
+function itemSellingArticles(item, { items, recipes, orders, indentBatches, grnReports }) {
+  if (!item) return [];
+  // The item itself, plus anything cut / processed from it.
+  const sources = [{ it: item, via: '' }];
+  (recipes || []).forEach((r) => {
+    if (!(r.ingredients || []).some((ing) => ing.itemId === item.id)) return;
+    const out = (items || []).find((x) => x.id === r.outputItemId);
+    if (out && !sources.some((s) => s.it.id === out.id)) sources.push({ it: out, via: out.name });
+  });
+
+  // Latest PO price for every platform + code seen in any uploaded PO.
+  const batchDate = {};
+  (orders || []).forEach((o) => { if (o.batchId && o.fulfilmentDate && !batchDate[o.batchId]) batchDate[o.batchId] = o.fulfilmentDate; });
+  const poIndex = {};
+  (indentBatches || []).forEach((b) => {
+    const reports = b.poReports && b.poReports.length ? b.poReports : (b.poRows && b.poRows.length ? [{ id: 'legacy', rows: b.poRows }] : []);
+    const fallback = Date.parse(batchDate[b.id] || b.purchaseDate || '') || 0;
+    reports.forEach((rep) => {
+      const at = poReportTime(rep) || fallback;
+      (rep.rows || []).forEach((row) => {
+        const code = String(row.code || '').trim().toLowerCase();
+        if (!code || !(Number(row.price) > 0)) return;
+        const hit = { price: Number(row.price), name: row.name || '', poNumber: rep.poNumber || '', at, date: at ? new Date(at).toISOString().slice(0, 10) : (batchDate[b.id] || '') };
+        const key = `${b.platform}|${code}`;
+        if (!poIndex[key] || at >= poIndex[key].at) poIndex[key] = hit;
+        // Also by name, for when the indent's article code isn't the PO's product number.
+        const nk = `${b.platform}|name:${poNameKey(row.name)}`;
+        if (poNameKey(row.name) && (!poIndex[nk] || at >= poIndex[nk].at)) poIndex[nk] = hit;
+      });
+    });
+  });
+
+  // Blinkit's newer PO schedule carries no prices, so its GRN (price per unit
+  // paid on receipt) is the next-best source for the latest selling price.
+  const grnIndex = {};
+  (grnReports || []).forEach((g) => {
+    const at = Date.parse(g.date || g.uploadedAt || '') || 0;
+    (g.rows || []).forEach((row) => {
+      const code = String(row.code || '').trim().toLowerCase();
+      if (!code || !(Number(row.price) > 0)) return;
+      const key = `${g.channel}|${code}`;
+      if (!grnIndex[key] || at >= grnIndex[key].at) grnIndex[key] = { price: Number(row.price), name: row.name || '', poNumber: '', at, date: g.date || g.uploadedAt || '', src: 'GRN' };
+    });
+  });
+
+  const byKey = {};
+  const add = (src, platform, codes, extra) => {
+    const clean = codes.map((c) => String(c || '').trim()).filter(Boolean);
+    // Only channels we still supply (Zepto mappings left on old items are ignored).
+    if (!PLATFORMS.includes(platform) || !clean.length) return;
+    const key = `${src.it.id}|${platform}|${clean[0].toLowerCase()}`;
+    const cur = byKey[key] || { key, platform, itemName: src.it.name, via: src.via, codes: [], names: [], name: '', pack: '', packKg: 0 };
+    if (extra.name && !cur.names.includes(extra.name)) cur.names.push(extra.name);
+    clean.forEach((c) => { if (!cur.codes.some((x) => x.toLowerCase() === c.toLowerCase())) cur.codes.push(c); });
+    if (extra.name && !cur.name) cur.name = extra.name;
+    if (extra.pack && !cur.pack) { cur.pack = extra.pack; cur.packKg = extra.packKg; }
+    byKey[key] = cur;
+  };
+  sources.forEach((src) => {
+    (src.it.aliases || []).forEach((a) => add(src, a.channel, [a.ean, a.code, a.altCode], { pack: packLabel(a.packSize, a.packUnit), packKg: packInKg(a.packSize, a.packUnit) }));
+    (orders || []).forEach((o) => {
+      const id = o.itemId || resolveItemIdByChannelCode(items || [], o.platform, o.rawEan, o.rawCode);
+      if (id === src.it.id) add(src, o.platform, [o.rawEan, o.rawCode], { name: o.rawName || '' });
+    });
+  });
+
+  return Object.values(byKey).map((a) => {
+    let po = null;
+    a.codes.forEach((c) => {
+      const hit = poIndex[`${a.platform}|${c.toLowerCase()}`];
+      if (hit && (!po || hit.at > po.at)) po = hit;
+    });
+    if (!po) {
+      // No code match: same article name (from the indent) in a PO.
+      a.names.forEach((n) => {
+        const k = poNameKey(n);
+        const hit = k && poIndex[`${a.platform}|name:${k}`];
+        if (hit && (!po || hit.at > po.at)) po = hit;
+      });
+    }
+    if (!po) {
+      a.codes.forEach((c) => {
+        const hit = grnIndex[`${a.platform}|${c.toLowerCase()}`];
+        if (hit && (!po || hit.at > po.at)) po = hit;
+      });
+    }
+    return { ...a, po, name: a.name || po?.name || `${a.itemName}${a.pack ? ` ${a.pack}` : ''}` };
+  }).sort((x, y) => (y.po ? 1 : 0) - (x.po ? 1 : 0) || (x.via ? 1 : 0) - (y.via ? 1 : 0) || String(x.platform).localeCompare(String(y.platform)) || String(x.name).localeCompare(String(y.name)));
+}
+
+// The Pricing-sheet article that a selling article (from itemSellingArticles) is.
+function matchPricingArticle(sa, pricingArticles) {
+  if (!sa) return null;
+  const cands = (pricingArticles || []).filter((p) => p.platform === sa.platform && p.product === sa.itemName);
+  if (!cands.length) return null;
+  const codes = (sa.codes || []).map((c) => String(c).toLowerCase());
+  const byCode = cands.find((p) => p.code && codes.includes(String(p.code).toLowerCase()));
+  if (byCode) return byCode;
+  const names = (sa.names || []).map((n) => String(n).toLowerCase());
+  const byName = cands.find((p) => names.includes(String(p.articleName || '').toLowerCase()));
+  if (byName) return byName;
+  if (sa.packKg) {
+    const byPack = cands.find((p) => Math.abs(packInKg(p.packSize, p.packUnit) - sa.packKg) < 0.0001);
+    if (byPack) return byPack;
+  }
+  return cands.length === 1 ? cands[0] : null;
+}
+
+// Edit one article's selling price with the same fields as the Pricing sheet.
+// Saving writes the article's pricingConfig doc, so the Pricing sheet shows it too.
+function ArticleSellingPricePage({ sellingArticle, article, config, onSave, onBack }) {
+  const numStr = (v) => (v == null ? '' : String(v));
+  const initBase = Number.isFinite(Number(article?.basePrice)) && article?.basePrice != null ? String(article.basePrice) : '';
+  const [base, setBase] = useState(initBase);
+  const [grading, setGrading] = useState(numStr(config?.gradingPercent ?? 0));
+  const [margin, setMargin] = useState(numStr(config?.vendorMarginPercent ?? 0));
+  const [packaging, setPackaging] = useState(numStr(config?.packaging ?? 0));
+  const [labour, setLabour] = useState(numStr(config?.labour ?? 0));
+  const [transport, setTransport] = useState(numStr(config?.transportation ?? 0));
+  const [useAuto, setUseAuto] = useState(false);
+  const [saved, setSaved] = useState(false);
+
+  const money = (n) => `₹${(Math.round(Number(n) * 100) / 100).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+  const sa = sellingArticle || {};
+  const ps = PO_PLATFORM_STYLE[sa.platform] || { bg: BG, fg: INK };
+  const autoBase = Number.isFinite(Number(article?.autoBasePrice)) && article?.autoBasePrice != null ? Number(article.autoBasePrice) : null;
+  const baseNum = useAuto ? autoBase : (base.trim() === '' ? null : Number(base));
+  const n = (v) => Number(v) || 0;
+  const cfg = { gradingPercent: n(grading), vendorMarginPercent: n(margin), packaging: n(packaging), labour: n(labour), transportation: n(transport) };
+  const graded = baseNum != null ? baseNum * (1 + cfg.gradingPercent / 100) : null;
+  const withMargin = graded != null ? graded * (1 + cfg.vendorMarginPercent / 100) : null;
+  const finalPrice = computeFinalPrice(baseNum, cfg);
+  const poPrice = sa.po ? Number(sa.po.price) : null;
+  const diff = finalPrice != null && poPrice != null ? Math.round((poPrice - finalPrice) * 100) / 100 : null;
+
+  const save = () => {
+    if (!article) return;
+    const patch = { ...cfg };
+    if (useAuto) patch.basePriceOverride = null;
+    else if (baseNum != null && baseNum > 0) {
+      // Matching the auto price keeps it auto (it keeps following purchase prices).
+      const same = autoBase != null && Math.abs(baseNum - autoBase) < 0.005;
+      patch.basePriceOverride = same ? null : Math.round(baseNum * 100) / 100;
+    }
+    onSave(article.key, patch, article.legacyKey);
+    setSaved(true);
+    setTimeout(() => setSaved(false), 3000);
+  };
+
+  const fieldRow = (label, sub, value, setValue, suffix, extra) => (
+    <div style={{ display: 'flex', alignItems: 'center', gap: 10, padding: '10px 0', borderTop: `1px solid ${LINE}` }}>
+      <div style={{ flex: 1, minWidth: 0 }}>
+        <div style={{ fontSize: 13, fontWeight: 700, color: INK }}>{label}</div>
+        {sub && <div style={{ fontSize: 11, color: MUTED, marginTop: 1 }}>{sub}</div>}
+      </div>
+      <div style={{ display: 'flex', alignItems: 'center', gap: 4, flexShrink: 0 }}>
+        {suffix === '₹' && <span style={{ fontSize: 13, color: MUTED, fontWeight: 700 }}>₹</span>}
+        <input type="number" inputMode="decimal" value={value} disabled={extra?.disabled}
+          onChange={(e) => setValue(e.target.value)} onFocus={(e) => e.target.select()}
+          style={{ width: 92, boxSizing: 'border-box', border: `1.5px solid ${LINE}`, borderRadius: 9, padding: '9px 10px', fontSize: 15, fontWeight: 700, textAlign: 'right', color: INK, background: extra?.disabled ? BG : '#fff', fontFamily: 'inherit' }} />
+        {suffix === '%' && <span style={{ fontSize: 13, color: MUTED, fontWeight: 700, width: 12 }}>%</span>}
+        {suffix === '₹' && <span style={{ width: 12 }} />}
+      </div>
+    </div>
+  );
+  const srcText = article?.autoBasePriceSource === 'recipe' ? 'recipe (ingredient cost)' : (article?.autoBasePriceSource === 'unitprice' ? 'unit price' : (article?.autoBasePriceSource === 'purchase' ? 'latest purchase' : ''));
+
+  return (
+    <div style={{ position: 'fixed', inset: 0, background: 'rgba(0,0,0,0.45)', display: 'flex', alignItems: 'flex-start', justifyContent: 'center', zIndex: 1000, overflowY: 'auto', padding: '30px 12px' }} onClick={onBack}>
+    <div style={{ width: '100%', maxWidth: 460, background: BG, borderRadius: 14, padding: 16 }} onClick={(e) => e.stopPropagation()}>
+      <button onClick={onBack} style={{ display: 'flex', alignItems: 'center', gap: 6, background: 'none', border: 'none', color: LEAF, fontWeight: 700, fontSize: 13, cursor: 'pointer', marginBottom: 12, padding: 0 }}>
+        ✕ Close
+      </button>
+
+      <SpCard style={{ marginBottom: 12 }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+          <span style={{ background: ps.bg, color: ps.fg, fontSize: 10, fontWeight: 800, padding: '2px 8px', borderRadius: 999 }}>{sa.platform}</span>
+          {sa.via && <span style={{ fontSize: 10, fontWeight: 700, color: LEAF }}>Cut</span>}
+        </div>
+        <div style={{ fontWeight: 800, fontSize: 17, color: INK, marginTop: 6, lineHeight: 1.25 }}>{article?.articleName || sa.name}</div>
+        <div style={{ fontSize: 11, color: MUTED, marginTop: 3 }}>{[article?.code || sa.codes?.[0], article ? (article.rawUnit || packLabel(article.packSize, article.packUnit)) : sa.pack].filter(Boolean).join(' · ')}</div>
+        {poPrice != null && (
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', background: BG, borderRadius: 10, padding: '9px 12px', marginTop: 10 }}>
+            <span style={{ fontSize: 12, color: MUTED }}>{sa.po.src === 'GRN' ? 'Latest GRN price' : `Latest PO price${sa.po.poNumber ? ` · ${sa.po.poNumber}` : ''}`}</span>
+            <span style={{ fontWeight: 800, fontSize: 16, color: LEAF_DARK }}>{money(poPrice)}</span>
+          </div>
+        )}
+      </SpCard>
+
+      {!article ? (
+        <SpCard><div style={{ fontSize: 13, color: MUTED, lineHeight: 1.5 }}>Ye article abhi Pricing sheet mein nahi hai. Iska indent (pack size ke saath) aane ke baad yahan price set kar payenge.</div></SpCard>
+      ) : (
+        <SpCard>
+          <div style={{ fontWeight: 800, fontSize: 14, color: INK, marginBottom: 4 }}>Selling price</div>
+          {fieldRow('Base price', useAuto ? `Auto · ${srcText || 'no price yet'}` : (article.hasBasePriceOverride ? 'Manually set' : (srcText ? `Auto · ${srcText}` : 'Per pack')), useAuto ? (autoBase != null ? String(autoBase) : '') : base, setBase, '₹', { disabled: useAuto })}
+          {(article.hasBasePriceOverride || (autoBase != null && base !== '' && Math.abs(Number(base) - autoBase) >= 0.005)) && autoBase != null && (
+            <label style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 11, color: MUTED, margin: '-4px 0 6px' }}>
+              <input type="checkbox" checked={useAuto} onChange={(e) => setUseAuto(e.target.checked)} /> Auto price use karo ({money(autoBase)})
+            </label>
+          )}
+          {fieldRow('Grading', graded != null ? `= ${money(graded)}` : 'Base price par %', grading, setGrading, '%')}
+          {fieldRow('Vendor margin', withMargin != null ? `= ${money(withMargin)}` : 'Grading ke baad %', margin, setMargin, '%')}
+          {fieldRow('Packaging', 'Per pack', packaging, setPackaging, '₹')}
+          {fieldRow('Labour', 'Per pack', labour, setLabour, '₹')}
+          {fieldRow('Transportation', 'Per pack', transport, setTransport, '₹')}
+
+          <div style={{ background: '#EAF3DE', border: `1px solid #9DBF86`, borderRadius: 12, padding: '12px 14px', marginTop: 10 }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+              <span style={{ fontSize: 13, fontWeight: 800, color: LEAF_DARK }}>FINAL PRICE</span>
+              <span style={{ fontSize: 22, fontWeight: 900, color: LEAF_DARK }}>{finalPrice == null ? '—' : money(finalPrice)}</span>
+            </div>
+            {diff != null && (
+              <div style={{ fontSize: 11, marginTop: 4, color: diff >= 0 ? LEAF_DARK : TOMATO, fontWeight: 700, textAlign: 'right' }}>
+                {diff >= 0 ? `PO price se ${money(diff)} kam` : `PO price se ${money(-diff)} zyada`}
+              </div>
+            )}
+          </div>
+          {saved && <div style={{ background: '#EAF3DE', color: LEAF_DARK, borderRadius: 8, padding: '8px 12px', fontSize: 12, fontWeight: 700, marginTop: 10 }}>✓ Pricing sheet mein save ho gaya</div>}
+          <button onClick={save} style={{ width: '100%', marginTop: 12, background: LEAF, color: '#fff', border: 'none', borderRadius: 10, padding: '13px', fontSize: 15, fontWeight: 800, cursor: 'pointer' }}>Save</button>
+          <div style={{ fontSize: 11, color: MUTED, marginTop: 8, lineHeight: 1.5 }}>Final = Base + Grading % → + Vendor margin % → + Packaging + Labour + Transportation</div>
+        </SpCard>
+      )}
+    </div>
+    </div>
+  );
+}
+
+function PurchasePanel({ grnReports = [], pricingPurchases, pricingConfig = [], city, canPrice = false, onUpdatePricing, purchases, orders, items, allItems, recipes, vendors, vendorLedger, totalSpend, stockCounts, indentBatches, onAdd, onAddLedgerEntry, onSavePlacedOrder, onDeleteOldPurchases, onResetPurchaseNeeds, onRestoreExcluded }) {
   const [categoryFilter, setCategoryFilter] = usePersistedState('fnv_purchase_category', 'ALL');
   const [vendorFilterId, setVendorFilterId] = usePersistedState('fnv_purchase_vendor', '');
   const [qtySort, setQtySort] = usePersistedState('fnv_purchase_qtysort', 'none'); // 'none' | 'asc' | 'desc'
@@ -5487,6 +5741,7 @@ function PurchasePanel({ purchases, orders, items, allItems, recipes, vendors, v
   const [itemSearch, setItemSearch] = useState('');
   const [view, setView] = useState('list'); // 'list' | 'purchased'
   const [selectedItemId, setSelectedItemId] = useState(null);
+  const [openArticleKey, setOpenArticleKey] = useState(null);
   const [selectedVendorId, setSelectedVendorId] = useState('');
   const [showAllVendorItems, setShowAllVendorItems] = useState(false);
   const [showAllVendorsInDropdown, setShowAllVendorsInDropdown] = useState(false);
@@ -5742,6 +5997,53 @@ function PurchasePanel({ purchases, orders, items, allItems, recipes, vendors, v
 
   const purchaseCount = (vendorId, itemName) => vendorLedger.filter((e) => e.vendorId === vendorId && e.itemName === itemName).length;
 
+  // Selling price (Blinkit / Flipkart articles) of the selected item + the Pricing sheet behind it.
+  const spItems = allItems && allItems.length ? allItems : items;
+  const spSelected = selectedItemId ? items.find((x) => x.id === selectedItemId) : null;
+  const spArticles = useMemo(() => (spSelected ? itemSellingArticles(spSelected, { items: spItems, recipes, orders, indentBatches, grnReports }) : []), [spSelected, spItems, recipes, orders, indentBatches, grnReports]);
+  const spConfigByKey = useMemo(() => { const m = {}; (pricingConfig || []).forEach((c) => { m[c.id] = c; }); return m; }, [pricingConfig]);
+  const spPricing = useMemo(() => (spSelected && canPrice ? buildPricingArticles(orders, items, pricingPurchases || purchases, city, spConfigByKey, recipes, spItems) : []), [spSelected, canPrice, orders, items, pricingPurchases, purchases, city, spConfigByKey, recipes, spItems]);
+  const spConfigFor = (pa) => (pa ? (spConfigByKey[pa.key] || spConfigByKey[pa.legacyKey]) : null);
+  const spOpen = openArticleKey ? spArticles.find((a) => a.key === openArticleKey) : null;
+  const spMoney = (n) => `₹${(Math.round(Number(n) * 100) / 100).toLocaleString('en-IN', { maximumFractionDigits: 2 })}`;
+  const spFmtDate = (d) => { const m = String(d || '').match(/^(\d{4})-(\d{2})-(\d{2})/); return m ? `${m[3]}/${m[2]}` : ''; };
+  const sellingPriceSection = (
+    <div style={{ border: `1px solid ${LINE}`, borderRadius: 10, padding: '10px 12px', marginBottom: 14 }}>
+      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'baseline', marginBottom: 4 }}>
+        <p style={{ margin: 0, fontSize: 11, color: MUTED, fontWeight: 700 }}>SELLING PRICE</p>
+        <span style={{ fontSize: 10, color: MUTED }}>latest PO / GRN se</span>
+      </div>
+      {spArticles.length === 0 && <p style={{ margin: '4px 0 0', fontSize: 12, color: MUTED }}>Is item ka koi Blinkit / Flipkart article code nahi mila.</p>}
+      {spArticles.map((a) => {
+        const ps = PO_PLATFORM_STYLE[a.platform] || { bg: BG, fg: INK };
+        const perKg = a.po && a.packKg ? a.po.price / a.packKg : 0;
+        const pa = canPrice ? matchPricingArticle(a, spPricing) : null;
+        const ours = pa ? computeFinalPrice(pa.basePrice, spConfigFor(pa)) : null;
+        return (
+          <div key={a.key} onClick={canPrice ? () => setOpenArticleKey(a.key) : undefined} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10, padding: '8px 0', borderTop: `1px solid ${LINE}`, cursor: canPrice ? 'pointer' : 'default' }}>
+            <div style={{ minWidth: 0 }}>
+              <span style={{ background: ps.bg, color: ps.fg, fontSize: 10, fontWeight: 800, padding: '2px 7px', borderRadius: 999 }}>{a.platform}</span>
+              {a.via && <span style={{ fontSize: 10, fontWeight: 700, color: LEAF, marginLeft: 6 }}>Cut</span>}
+              <div style={{ fontSize: 13, fontWeight: 700, color: INK, marginTop: 3 }}>{a.name}</div>
+              <div style={{ fontSize: 11, color: MUTED }}>{[a.codes[0], a.pack].filter(Boolean).join(' · ')}</div>
+            </div>
+            <div style={{ textAlign: 'right', flexShrink: 0 }}>
+              {a.po ? (
+                <>
+                  <div style={{ fontSize: 15, fontWeight: 800, color: LEAF_DARK }}>{spMoney(a.po.price)}</div>
+                  {perKg > 0 && <div style={{ fontSize: 10, color: MUTED }}>≈ {spMoney(perKg)}/kg</div>}
+                  <div style={{ fontSize: 10, color: MUTED }}>{[a.po.src === 'GRN' ? 'GRN' : (a.po.poNumber ? `PO ${a.po.poNumber}` : 'PO'), spFmtDate(a.po.date)].filter(Boolean).join(' · ')}</div>
+                </>
+              ) : <div style={{ fontSize: 12, color: MUTED }}>—</div>}
+              {canPrice && <div style={{ fontSize: 11, color: TOMATO, fontWeight: 700, marginTop: 2 }}>Our {ours == null ? '—' : spMoney(ours)} ›</div>}
+            </div>
+          </div>
+        );
+      })}
+      {canPrice && spArticles.length > 0 && <p style={{ margin: '6px 0 0', fontSize: 11, color: MUTED }}>Article par click karke apna selling price set karein (Pricing sheet).</p>}
+    </div>
+  );
+
   const ItemDetailPanel = () => {
     if (!selectedItemId) return (
       <Panel style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', minHeight: 200 }}>
@@ -5796,6 +6098,8 @@ function PurchasePanel({ purchases, orders, items, allItems, recipes, vendors, v
             <p style={{ margin: 0, fontSize: 14, fontWeight: 800, color: TOMATO }}>{data.toBuy} {data.unit}</p>
           </div>
         </div>
+
+        {sellingPriceSection}
 
         {/* Vendor selector */}
         <p style={{ margin: '0 0 4px', fontSize: 11, color: MUTED, fontWeight: 700 }}>SELECT VENDOR</p>
@@ -6138,6 +6442,17 @@ function PurchasePanel({ purchases, orders, items, allItems, recipes, vendors, v
 
           <ItemDetailPanel />
         </div>
+      )}
+
+      {spOpen && (
+        <ArticleSellingPricePage
+          key={spOpen.key}
+          sellingArticle={spOpen}
+          article={matchPricingArticle(spOpen, spPricing)}
+          config={spConfigFor(matchPricingArticle(spOpen, spPricing))}
+          onSave={onUpdatePricing}
+          onBack={() => setOpenArticleKey(null)}
+        />
       )}
 
       {showOrderNameModal && (
